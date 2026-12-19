@@ -236,3 +236,29 @@ func TestWriteMCPMessage(t *testing.T) {
 	require.Equal(t, string(payload)+"\n", bufND.String())
 }
 
+func TestServeMCPOnDemandDiscoveryAndRetry(t *testing.T) {
+	const discovery = `{"jsonrpc":"2.0","method":"initialize","id":1}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","method":"tools/list","id":2}
+`
+	const call = `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"flow_ping"},"id":3}
+`
+	opens := 0
+	open := func() (*Server, error) {
+		opens++
+		if opens == 1 {
+			return nil, fmt.Errorf("database busy")
+		}
+		return &Server{}, nil
+	}
+	var out bytes.Buffer
+	require.NoError(t, ServeMCPOnDemand(context.Background(), strings.NewReader(discovery), &out, open))
+	require.Zero(t, opens)
+	require.Contains(t, out.String(), BuildVersion)
+	require.Contains(t, out.String(), "flow_ping")
+	out.Reset()
+	require.NoError(t, ServeMCPOnDemand(context.Background(), strings.NewReader(strings.Repeat(call, 3)), &out, open))
+	require.Equal(t, 2, opens)
+	require.Contains(t, out.String(), "database busy")
+	require.Equal(t, 2, strings.Count(out.String(), `"result"`))
+}

@@ -108,31 +108,22 @@ func (e *Engine) CreateTaskBatch(ctx context.Context, req CreateTaskBatchRequest
 			Metadata:           cloneStringMap(t.Metadata),
 		}
 
-		if e.tasks[req.NamespaceID] == nil {
-			e.tasks[req.NamespaceID] = make(map[string]*Task)
-		}
-		e.tasks[req.NamespaceID][t.ID] = task
+		created = append(created, task)
+	}
 
-		ev := Event{
-			TaskID:    t.ID,
+	events := make([]Event, len(created))
+	for i, task := range created {
+		events[i] = Event{
+			TaskID:     task.ID,
 			Transition: string(TransStart),
 			FromState:  TaskAssigned,
 			ToState:    TaskAssigned,
 			Timestamp:  now,
 			Reason:     "batch created",
 		}
-		e.appendEventLocked(req.NamespaceID, t.ID, ev)
-
-		if e.db != nil {
-			if err := insertTask(e.db, task); err != nil {
-				return nil, fmt.Errorf("persist task %s: %w", t.ID, err)
-			}
-			if err := insertEvent(e.db, req.NamespaceID, t.ID, ev); err != nil {
-				return nil, fmt.Errorf("persist event for %s: %w", t.ID, err)
-			}
-		}
-
-		created = append(created, cloneTask(task))
+	}
+	if err := e.persistTasks(ctx, created, events, true); err != nil {
+		return nil, err
 	}
 
 	// Update DAG status once

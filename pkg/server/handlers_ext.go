@@ -81,6 +81,7 @@ func (s *Server) handleTaskQuery(ctx context.Context, input map[string]any) (map
 		q.Tags = tags
 	}
 
+	q.OmitReviewDiff = true
 	tasks, err := s.engine.QueryTasks(ctx, q)
 	if err != nil {
 		return nil, err

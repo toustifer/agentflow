@@ -151,8 +151,14 @@ func (s *Server) ServeMCP(ctx context.Context, in io.Reader, out io.Writer) erro
 
 // ServeMCP runs the MCP server loop over in and out with auto-detected adaptive framing.
 func ServeMCP(ctx context.Context, in io.Reader, out io.Writer, srv *Server) error {
-	reader := bufio.NewReader(in)
+	return ServeMCPOnDemand(ctx, in, out, func() (*Server, error) { return srv, nil })
+}
 
+// ServeMCPOnDemand allows discovery-only clients to avoid opening the database.
+// The caller owns the server and closes it when the transport returns.
+func ServeMCPOnDemand(ctx context.Context, in io.Reader, out io.Writer, open func() (*Server, error)) error {
+	reader := bufio.NewReader(in)
+	var srv *Server
 	for {
 		body, mode, err := ReadMCPMessage(reader)
 		if err != nil {
@@ -178,22 +184,25 @@ func ServeMCP(ctx context.Context, in io.Reader, out io.Writer, srv *Server) err
 			resp.Result = map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "agentflow", "version": "0.1.0"},
+				"serverInfo":      map[string]any{"name": "agentflow", "version": BuildVersion},
 			}
 		case "tools/list":
-			resp.Result = map[string]any{"tools": srv.Tools()}
-		case "tools/call":
-			name, _ := req.Params["name"].(string)
-			args, _ := req.Params["arguments"].(map[string]any)
-			data, callErr := srv.Handle(ctx, name, args)
-			if callErr != nil {
-				resp.Error = &RPCError{Code: -32603, Message: callErr.Error()}
-			} else {
-				resp.Result = map[string]any{"content": []any{map[string]any{"type": "text", "text": FormatToolResult(data)}}}
-			}
+			resp.Result = map[string]any{"tools": toolSpecs()}
 		default:
-			// Direct method dispatch for file-mode bridge.
-			data, callErr := srv.Handle(ctx, req.Method, req.Params)
+			if srv == nil {
+				srv, err = open()
+				if err != nil {
+					srv = nil
+					resp.Error = &RPCError{Code: -32603, Message: "initialize server: " + err.Error()}
+					break
+				}
+			}
+			name, args := req.Method, req.Params
+			if req.Method == "tools/call" {
+				name, _ = req.Params["name"].(string)
+				args, _ = req.Params["arguments"].(map[string]any)
+			}
+			data, callErr := srv.Handle(ctx, name, args)
 			if callErr != nil {
 				resp.Error = &RPCError{Code: -32603, Message: callErr.Error()}
 			} else {

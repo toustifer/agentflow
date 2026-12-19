@@ -1,7 +1,7 @@
 # Download-first install for Windows (no Go, no git clone).
 # Usage (PowerShell):
 #   irm https://raw.githubusercontent.com/toustifer/agentflow/master/scripts/install.ps1 | iex
-#   $env:VERSION='v0.3.0'; .\install.ps1
+#   $env:VERSION='v0.3.1'; .\install.ps1
 #   .\install.ps1 -WriteConfig -WriteCodexConfig
 
 param(
@@ -16,7 +16,7 @@ param(
         try {
           (Invoke-RestMethod "https://raw.githubusercontent.com/toustifer/agentflow/master/skills/agentflow/VERSION" -UseBasicParsing).Trim()
         } catch {
-          "v0.3.0"
+          "v0.3.1"
         }
       }
     }

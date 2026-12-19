@@ -43,6 +43,16 @@ func main() {
 				"date":    date,
 			})
 			return
+		case "archive-reviews":
+			if len(os.Args) != 4 {
+				log.Fatal("usage: agentflow archive-reviews <source.db> <new.db>")
+			}
+			n, err := engine.ArchiveReviews(context.Background(), os.Args[2], os.Args[3])
+			if err != nil {
+				log.Fatalf("archive reviews: %v", err)
+			}
+			fmt.Printf("Archived %d reviews in %s\n", n, os.Args[3])
+			return
 		case "stdio":
 			if err := runMCPStdio(); err != nil {
 				log.Fatalf("mcp server exited: %v", err)
@@ -60,6 +70,7 @@ func main() {
 			fmt.Print(`agentflow — local orchestration MCP
 
 Usage:
+  agentflow archive-reviews <source.db> <new.db>  Export a compact database snapshot
   agentflow stdio           Run MCP over stdin/stdout (Claude Code)
   agentflow version         Print version
   agentflow version-json    Print version as JSON
@@ -170,13 +181,16 @@ func runHTTP() error {
 }
 
 func runMCPStdio() error {
-	components, err := buildComponents()
-	if err != nil {
-		return err
-	}
-	defer components.close()
-
-	return serveMCP(context.Background(), os.Stdin, os.Stdout, components.server)
+	var components *runtimeComponents
+	defer func() { components.close() }()
+	return lwserver.ServeMCPOnDemand(context.Background(), os.Stdin, os.Stdout, func() (*lwserver.Server, error) {
+		var err error
+		components, err = buildComponents()
+		if err != nil {
+			return nil, err
+		}
+		return components.server, nil
+	})
 }
 
 type runtimeComponents struct {
@@ -202,7 +216,10 @@ func buildComponents() (*runtimeComponents, error) {
 	if dbPath == ":memory:" {
 		backendName = "sqlite-in-memory"
 	}
-	cfg := engine.NewEngineConfig{DBPath: dbPath}
+	cfg := engine.NewEngineConfig{
+		DBPath:        dbPath,
+		InlineReviews: os.Getenv("AGENTFLOW_INLINE_REVIEWS") == "1",
+	}
 
 	eng, err := engine.NewEngine(cfg)
 	if err != nil {
@@ -264,4 +281,3 @@ func readMCPMessage(reader *bufio.Reader) ([]byte, error) {
 func writeMCPMessage(out io.Writer, payload []byte) error {
 	return lwserver.WriteMCPMessage(out, payload, lwserver.FramingContentLength)
 }
-

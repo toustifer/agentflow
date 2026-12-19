@@ -340,7 +340,11 @@ func (e *Engine) GetDAGGraph(ctx context.Context, nsID, dagID string) (*DAGGraph
 	var tasks []Task
 	for _, t := range e.tasks[nsID] {
 		if t.DAGID == dagID {
-			tasks = append(tasks, *cloneTask(t))
+			item, err := e.taskCopy(ctx, t, false)
+			if err != nil {
+				return nil, err
+			}
+			tasks = append(tasks, *item)
 		}
 	}
 	sort.Slice(tasks, func(i, j int) bool { return tasks[i].ID < tasks[j].ID })

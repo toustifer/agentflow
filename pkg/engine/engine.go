@@ -19,6 +19,7 @@ var (
 )
 
 type Engine struct {
+	inlineReviews    bool
 	mu               sync.RWMutex
 	namespaces       map[string]*Namespace
 	tasks            map[string]map[string]*Task
@@ -40,6 +41,8 @@ type NewEngineConfig struct {
 	//   ":memory:"   – in-memory SQLite (useful for testing).
 	//   "/path/to.db" – persistent SQLite file.
 	DBPath string
+	// InlineReviews keeps new writes readable by pre-v0.3.1 clients sharing the file.
+	InlineReviews bool
 }
 
 type CreateNamespaceRequest struct {
@@ -74,7 +77,8 @@ type CreateTaskRequest struct {
 }
 
 type StateFilter struct {
-	States map[TaskState]bool
+	OmitReviewDiff bool
+	States         map[TaskState]bool
 }
 
 type Namespace struct {
@@ -86,6 +90,7 @@ type Namespace struct {
 }
 
 type Task struct {
+	metadataDeferred   bool              // SQLite holds the full metadata; only set on cached tasks.
 	ID                 string            `json:"id"`
 	NamespaceID        string            `json:"namespace_id"`
 	Title              string            `json:"title"`
@@ -143,6 +148,7 @@ const (
 
 func NewEngine(cfg NewEngineConfig) (*Engine, error) {
 	e := &Engine{
+		inlineReviews:    cfg.InlineReviews,
 		namespaces:       make(map[string]*Namespace),
 		tasks:            make(map[string]map[string]*Task),
 		history:          make(map[string]map[string][]Event),
@@ -177,13 +183,6 @@ func NewEngine(cfg NewEngineConfig) (*Engine, error) {
 			return nil, fmt.Errorf("load tasks: %w", err)
 		}
 		e.tasks = taskMap
-
-		histMap, err := loadHistory(db)
-		if err != nil {
-			db.Close()
-			return nil, fmt.Errorf("load history: %w", err)
-		}
-		e.history = histMap
 
 		dagMap, err := loadDAGs(db)
 		if err != nil {
@@ -356,10 +355,15 @@ func (e *Engine) DeleteNamespace(ctx context.Context, nsID string, confirm bool)
 		taskCount := len(e.tasks[nsID])
 		workerCount := len(e.workers[nsID])
 		dagCount := len(e.dags[nsID])
-		eventMap := e.history[nsID]
 		eventCount := 0
-		for _, evs := range eventMap {
-			eventCount += len(evs)
+		if e.db != nil {
+			if err := e.db.QueryRowContext(ctx, "SELECT count(*) FROM events WHERE namespace_id=?", nsID).Scan(&eventCount); err != nil {
+				return err
+			}
+		} else {
+			for _, evs := range e.history[nsID] {
+				eventCount += len(evs)
+			}
 		}
 		return fmt.Errorf(
 			"⚠️ 删除确认：namespace %q (%s) 将级联删除 %d 个 DAG、%d 个 Task、%d 个 Worker、%d 条事件。\n"+
@@ -427,7 +431,6 @@ func (e *Engine) CreateTask(ctx context.Context, req CreateTaskRequest) (*Task, 
 			return nil, err
 		}
 	}
-	e.tasks[req.NamespaceID][req.ID] = task
 	ev := Event{
 		TaskID:     req.ID,
 		Transition: string(TransStart),
@@ -437,15 +440,8 @@ func (e *Engine) CreateTask(ctx context.Context, req CreateTaskRequest) (*Task, 
 		Reason:     "task created",
 		Metadata:   cloneStringMap(req.Metadata),
 	}
-	e.appendEventLocked(req.NamespaceID, req.ID, ev)
-
-	if e.db != nil {
-		if err := insertTask(e.db, task); err != nil {
-			return nil, fmt.Errorf("persist task: %w", err)
-		}
-		if err := insertEvent(e.db, req.NamespaceID, req.ID, ev); err != nil {
-			return nil, fmt.Errorf("persist event: %w", err)
-		}
+	if err := e.persistTask(ctx, task, &ev, true); err != nil {
+		return nil, err
 	}
 
 	// Update DAG status if task belongs to one
@@ -466,7 +462,7 @@ func (e *Engine) UpdateTask(ctx context.Context, nsID, taskID string, req Update
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	task, err := e.getTaskLocked(nsID, taskID)
+	task, err := e.getTaskLocked(ctx, nsID, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -488,10 +484,8 @@ func (e *Engine) UpdateTask(ctx context.Context, nsID, taskID string, req Update
 		}
 	}
 	task.UpdatedAt = time.Now().UTC()
-	if e.db != nil {
-		if err := updateTask(e.db, task); err != nil {
-			return nil, fmt.Errorf("persist task update: %w", err)
-		}
+	if err := e.persistTask(ctx, task, nil, false); err != nil {
+		return nil, err
 	}
 	return cloneTask(task), nil
 }
@@ -500,7 +494,7 @@ func (e *Engine) TransitionTask(ctx context.Context, nsID, taskID string, t Task
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	task, err := e.getTaskLocked(nsID, taskID)
+	task, err := e.getTaskLocked(ctx, nsID, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -572,15 +566,8 @@ func (e *Engine) TransitionTask(ctx context.Context, nsID, taskID string, t Task
 		Reason:     meta["reason"],
 		Metadata:   cloneStringMap(meta),
 	}
-	e.appendEventLocked(nsID, taskID, ev)
-
-	if e.db != nil {
-		if err := updateTask(e.db, task); err != nil {
-			return nil, fmt.Errorf("persist task update: %w", err)
-		}
-		if err := insertEvent(e.db, nsID, taskID, ev); err != nil {
-			return nil, fmt.Errorf("persist event: %w", err)
-		}
+	if err := e.persistTask(ctx, task, &ev, false); err != nil {
+		return nil, err
 	}
 
 	// Update DAG status if task belongs to one
@@ -593,11 +580,7 @@ func (e *Engine) GetTask(ctx context.Context, nsID, taskID string) (*Task, error
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 
-	task, err := e.getTaskLocked(nsID, taskID)
-	if err != nil {
-		return nil, err
-	}
-	return cloneTask(task), nil
+	return e.getTaskLocked(ctx, nsID, taskID)
 }
 
 func (e *Engine) ListTasks(ctx context.Context, nsID string, filter StateFilter) ([]Task, error) {
@@ -612,7 +595,11 @@ func (e *Engine) ListTasks(ctx context.Context, nsID string, filter StateFilter)
 		if len(filter.States) > 0 && !filter.States[task.State] {
 			continue
 		}
-		out = append(out, *cloneTask(task))
+		item, err := e.taskCopy(ctx, task, filter.OmitReviewDiff)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *item)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
@@ -625,9 +612,15 @@ func (e *Engine) GetHistory(ctx context.Context, nsID, taskID string) ([]Event, 
 	if _, ok := e.namespaces[nsID]; !ok {
 		return nil, ErrNamespaceNotFound
 	}
+	if e.db != nil {
+		return loadHistory(ctx, e.db, nsID, taskID)
+	}
 	h := e.history[nsID][taskID]
 	out := make([]Event, len(h))
 	copy(out, h)
+	for i := range out {
+		out[i].Metadata = cloneStringMap(out[i].Metadata)
+	}
 	return out, nil
 }
 
@@ -636,6 +629,7 @@ func (e *Engine) GetHistory(ctx context.Context, nsID, taskID string) ([]Event, 
 // ---------------------------------------------------------------------------
 
 type TaskQuery struct {
+	OmitReviewDiff bool
 	NamespaceID    string
 	DAGID          string
 	AssignedWorker string
@@ -707,7 +701,11 @@ func (e *Engine) QueryTasks(ctx context.Context, q TaskQuery) ([]Task, error) {
 				continue
 			}
 		}
-		out = append(out, *cloneTask(t))
+		item, err := e.taskCopy(ctx, t, q.OmitReviewDiff)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *item)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
@@ -769,7 +767,7 @@ func (e *Engine) validateDAGDepsLocked(nsID, dagID string, deps []string, taskID
 	return nil
 }
 
-func (e *Engine) getTaskLocked(nsID, taskID string) (*Task, error) {
+func (e *Engine) getTaskLocked(ctx context.Context, nsID, taskID string) (*Task, error) {
 	if _, ok := e.namespaces[nsID]; !ok {
 		return nil, ErrNamespaceNotFound
 	}
@@ -777,7 +775,7 @@ func (e *Engine) getTaskLocked(nsID, taskID string) (*Task, error) {
 	if !ok {
 		return nil, ErrTaskNotFound
 	}
-	return task, nil
+	return e.taskCopy(ctx, task, false)
 }
 
 func (e *Engine) appendEventLocked(nsID, taskID string, event Event) {

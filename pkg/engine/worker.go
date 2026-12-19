@@ -293,9 +293,9 @@ func (e *Engine) WorkerPromptGet(ctx context.Context, nsID, workerID, taskID, ta
 	}
 
 	if taskID != "" {
-		task, ok := e.tasks[nsID][taskID]
-		if !ok {
-			return "", errors.New("task not found")
+		task, err := e.getTaskLocked(ctx, nsID, taskID)
+		if err != nil {
+			return "", err
 		}
 		if title == "" {
 			title = task.Title

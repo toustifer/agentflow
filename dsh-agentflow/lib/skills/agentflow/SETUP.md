@@ -2,7 +2,7 @@
 
 > Canonical public mirror: https://hub.stifer.xyz/agentflow-setup.md  
 > **Default install = download Release (no Go, no git clone).**  
-> Updated: 2026-09-12 · Release **v0.3.0**
+> Updated: 2026-12-19 · Release **v0.3.1**
 
 ## 概述
 
@@ -16,6 +16,12 @@ agentflow 本地侧是 **三件套**（缺一不可）：
 
 **本地 MCP 服务器 = Go 二进制 `agentflow stdio`（预编译下载）。**  
 不要再走 `agent-company` + Node `agentflow-mcp.mjs` 主路径（已废弃）。
+
+## v0.3.1 共享数据库与评审归档
+
+多个客户端共用同一份 SQLite 数据库时，如果还有旧版进程，请先给每个新版 MCP 服务设置 `AGENTFLOW_INLINE_REVIEWS=1`，让旧版也能读取新增的评审内容。所有客户端升级后，可移除此设置，启用超过 100 KiB 的评审差异压缩和去重。
+
+运行 `agentflow archive-reviews source.db snapshot.db` 可将历史数据导出到一个新文件。目标文件须位于支持硬链接的文件系统。导出的快照仅供 v0.3.1 及以上版本使用。若要用快照替换工作库，先停止所有写入，再导出、核对并统一切换各客户端的 `AGENTFLOW_DB_PATH`。
 
 ## 验收三层（不要混）
 
@@ -41,7 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/toustifer/agentflow/master/scripts/
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/toustifer/agentflow/master/scripts/install.sh \
-  | VERSION=v0.3.0 bash -s -- --write-config --write-codex-config
+  | VERSION=v0.3.1 bash -s -- --write-config --write-codex-config
 ```
 
 脚本会：
@@ -65,14 +71,14 @@ curl -fsSL https://raw.githubusercontent.com/toustifer/agentflow/master/scripts/
 irm https://raw.githubusercontent.com/toustifer/agentflow/master/scripts/install.ps1 | iex
 # 或:
 # $script = irm 'https://raw.githubusercontent.com/toustifer/agentflow/master/scripts/install.ps1'
-# & ([scriptblock]::Create($script)) -Version 'v0.3.0' -WriteConfig -WriteCodexConfig
+# & ([scriptblock]::Create($script)) -Version 'v0.3.1' -WriteConfig -WriteCodexConfig
 ```
 
 装到 `%USERPROFILE%\.claude\skills\agentflow\`，二进制为 `bin\agentflow.exe`。环境要求：PowerShell、Node 18+、Python 3.8+（纯标准库无 pip 依赖）。
 
 ## 手动下载（不用 install 脚本）
 
-Release：https://github.com/toustifer/agentflow/releases/tag/v0.3.0
+Release：https://github.com/toustifer/agentflow/releases/tag/v0.3.1
 
 | 资产 | 用途 |
 |------|------|
@@ -83,7 +89,7 @@ Release：https://github.com/toustifer/agentflow/releases/tag/v0.3.0
 | `agentflow-windows-amd64.exe` | Windows x64 |
 
 ```bash
-VERSION=v0.3.0
+VERSION=v0.3.1
 BASE=https://github.com/toustifer/agentflow/releases/download/$VERSION
 DEST=~/.claude/skills/agentflow
 mkdir -p "$DEST/bin"
@@ -181,7 +187,7 @@ node ~/.claude/skills/agentflow/hooks/mode-cli.js update
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/toustifer/agentflow/master/scripts/install.sh \
-  | VERSION=v0.3.0 bash -s -- --write-config --write-codex-config
+  | VERSION=v0.3.1 bash -s -- --write-config --write-codex-config
 ```
 
 然后**完全退出并重启 Claude Code 和 Codex**，再跑一次 `/agentflow update`。
@@ -207,8 +213,8 @@ rsync -a skills/agentflow/ ~/.claude/skills/agentflow/
 mkdir -p ~/.claude/skills/agentflow/bin
 go build -o ~/.claude/skills/agentflow/bin/agentflow ./cmd/agentflow/
 # 发布者：
-# VERSION=v0.3.0 bash scripts/build-release.sh
-# gh release create v0.3.0 dist/agentflow-* dist/skill.tgz
+# VERSION=v0.3.1 bash scripts/build-release.sh
+# gh release create v0.3.1 dist/agentflow-* dist/skill.tgz
 ```
 
 ## Codex CLI（同一二进制）

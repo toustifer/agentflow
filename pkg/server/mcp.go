@@ -12,7 +12,7 @@ import (
 )
 
 // MaxReviewDiffBytes limits git diff stored in task review metadata (100KB).
-const MaxReviewDiffBytes = 100 * 1024
+const MaxReviewDiffBytes = engine.MaxInlineDiffBytes
 
 // MaxListMetadataBytes limits any single metadata value in task list/query responses (32KB).
 const MaxListMetadataBytes = 32 * 1024
@@ -100,7 +100,9 @@ var toolDescriptions = map[string]string{
 		"Needs no business_code of its own. Optional `namespace_id`/`workdir` only affect which credential layers are consulted.",
 }
 
-func (s *Server) Tools() []ToolSpec {
+func (s *Server) Tools() []ToolSpec { return toolSpecs() }
+
+func toolSpecs() []ToolSpec {
 	tools := []ToolSpec{
 		{Name: "namespace_create"},
 		{Name: "namespace_get"},
@@ -1062,7 +1064,7 @@ func (s *Server) handleNamespaceDelete(ctx context.Context, input map[string]any
 	taskCount := 0
 	workerCount := 0
 	dagCount := 0
-	if tasks, err := s.engine.ListTasks(ctx, nsID, engine.StateFilter{}); err == nil {
+	if tasks, err := s.engine.ListTasks(ctx, nsID, engine.StateFilter{OmitReviewDiff: true}); err == nil {
 		taskCount = len(tasks)
 	}
 	if workers, err := s.engine.ListWorkers(ctx, nsID); err == nil {
@@ -1277,7 +1279,7 @@ func (s *Server) handleTaskList(ctx context.Context, input map[string]any) (task
 		return taskListResult{}, err
 	}
 
-	filter := engine.StateFilter{States: make(map[engine.TaskState]bool, len(states))}
+	filter := engine.StateFilter{OmitReviewDiff: true, States: make(map[engine.TaskState]bool, len(states))}
 	for _, state := range states {
 		filter.States[engine.TaskState(state)] = true
 	}

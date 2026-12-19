@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -47,6 +48,13 @@ CREATE TABLE IF NOT EXISTS tasks (
 	FOREIGN KEY (namespace_id) REFERENCES namespaces(id)
 );
 
+CREATE TABLE IF NOT EXISTS review_blobs (
+	namespace_id TEXT NOT NULL,
+	digest TEXT NOT NULL,
+	body BLOB NOT NULL,
+	PRIMARY KEY(namespace_id, digest)
+);
+
 CREATE TABLE IF NOT EXISTS events (
 	id          INTEGER PRIMARY KEY AUTOINCREMENT,
 	namespace_id TEXT NOT NULL,
@@ -59,6 +67,8 @@ CREATE TABLE IF NOT EXISTS events (
 	reason      TEXT NOT NULL DEFAULT '',
 	metadata    TEXT NOT NULL DEFAULT '{}'
 );
+
+CREATE INDEX IF NOT EXISTS idx_events_task ON events(namespace_id, task_id, id);
 
 CREATE TABLE IF NOT EXISTS dags (
 	id                    TEXT NOT NULL,
@@ -168,7 +178,13 @@ CREATE INDEX IF NOT EXISTS idx_goals_ns_status ON goals(namespace_id, status);`
 // openSQLite opens (or creates) a SQLite database at dbPath and ensures the
 // schema tables exist.  The caller must call db.Close() when finished.
 func openSQLite(dbPath string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", dbPath)
+	// Reserve the write lock before checking for a shared review blob. This
+	// avoids racing a second writer when upgrading a read transaction.
+	sep := "?"
+	if strings.Contains(dbPath, "?") {
+		sep = "&"
+	}
+	db, err := sql.Open("sqlite", dbPath+sep+"_txlock=immediate&_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -179,6 +195,10 @@ func openSQLite(dbPath string) (*sql.DB, error) {
 		return nil, fmt.Errorf("create schema: %w", err)
 	}
 
+	if err := addReviewColumns(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("review storage: %w", err)
+	}
 	// Migration: add new columns to existing tasks tables
 	if err := migrateTasksTable(db); err != nil {
 		db.Close()
@@ -288,7 +308,6 @@ func migrateDAGsTable(db *sql.DB) error {
 	return nil
 }
 
-
 // ---------------------------------------------------------------------------
 // Namespace persistence
 // ---------------------------------------------------------------------------
@@ -344,51 +363,68 @@ func loadNamespaces(db *sql.DB) (map[string]*Namespace, error) {
 // Task persistence
 // ---------------------------------------------------------------------------
 
-func insertTask(db *sql.DB, task *Task) error {
+func insertTask(db *sql.Tx, task *Task, inline bool) error {
 	ac := mustMarshalJSON(task.AcceptanceCriteria)
 	of := mustMarshalJSON(task.OutputFiles)
 	deps := mustMarshalJSON(task.DependsOn)
 	tags := mustMarshalJSON(task.Tags)
-	meta := mustMarshalJSON(task.Metadata)
-	_, err := db.Exec(
+	meta, ref, err := storeMetadata(db, task.NamespaceID, task.Metadata, inline)
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(
 		`INSERT INTO tasks (id, namespace_id, title, description, state, assigned_worker,
 		 acceptance_criteria, output_files, dag_id, depends_on, tags, priority,
 		 estimated_hours, actual_hours, worker_agent_id, review_cycle,
-		 created_at, updated_at, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 created_at, updated_at, metadata, review_blob) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		task.ID, task.NamespaceID, task.Title, task.Description, string(task.State),
 		task.AssignedWorker, ac, of, task.DAGID, deps, tags, task.Priority,
 		task.EstimatedHours, task.ActualHours, task.WorkerAgentID, task.ReviewCycle,
-		task.CreatedAt.Format(time.RFC3339Nano), task.UpdatedAt.Format(time.RFC3339Nano), meta,
+		task.CreatedAt.Format(time.RFC3339Nano), task.UpdatedAt.Format(time.RFC3339Nano), meta, ref,
 	)
 	return err
 }
 
-func updateTask(db *sql.DB, task *Task) error {
+func updateTask(db *sql.Tx, task *Task, inline bool) error {
 	ac := mustMarshalJSON(task.AcceptanceCriteria)
 	of := mustMarshalJSON(task.OutputFiles)
 	deps := mustMarshalJSON(task.DependsOn)
 	tags := mustMarshalJSON(task.Tags)
-	meta := mustMarshalJSON(task.Metadata)
-	_, err := db.Exec(
+	meta, ref, err := storeMetadata(db, task.NamespaceID, task.Metadata, inline)
+	if err != nil {
+		return err
+	}
+	result, err := db.Exec(
 		`UPDATE tasks SET title=?, description=?, state=?, assigned_worker=?,
 		 acceptance_criteria=?, output_files=?, dag_id=?, depends_on=?, tags=?,
 		 priority=?, estimated_hours=?, actual_hours=?, worker_agent_id=?, review_cycle=?,
-		 updated_at=?, metadata=? WHERE namespace_id=? AND id=?`,
+		 updated_at=?, metadata=?, review_blob=? WHERE namespace_id=? AND id=?`,
 		task.Title, task.Description, string(task.State),
 		task.AssignedWorker, ac, of, task.DAGID, deps, tags,
 		task.Priority, task.EstimatedHours, task.ActualHours,
 		task.WorkerAgentID, task.ReviewCycle,
-		task.UpdatedAt.Format(time.RFC3339Nano), meta,
+		task.UpdatedAt.Format(time.RFC3339Nano), meta, ref,
 		task.NamespaceID, task.ID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrTaskNotFound
+	}
+	return nil
 }
 
 func loadTasks(db *sql.DB) (map[string]map[string]*Task, error) {
 	rows, err := db.Query(`SELECT id, namespace_id, title, description, state, assigned_worker,
 		acceptance_criteria, output_files, dag_id, depends_on, tags, priority,
 		estimated_hours, actual_hours, worker_agent_id, review_cycle,
-		created_at, updated_at, metadata FROM tasks`)
+		created_at, updated_at,
+		CASE WHEN review_blob='' AND octet_length(metadata)<=? THEN metadata END FROM tasks`, maxCachedMetadataBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -397,11 +433,12 @@ func loadTasks(db *sql.DB) (map[string]map[string]*Task, error) {
 	out := make(map[string]map[string]*Task)
 	for rows.Next() {
 		var (
-			id, nsID, title, desc, stateStr, worker string
-			acStr, ofStr, dagID, depsStr, tagsStr, waID, createdAtStr, updatedAtStr, metaStr string
-			reviewCycle int
-			priority int
-			estimatedHours, actualHours float64
+			id, nsID, title, desc, stateStr, worker                                 string
+			acStr, ofStr, dagID, depsStr, tagsStr, waID, createdAtStr, updatedAtStr string
+			metaStr                                                                 sql.NullString
+			reviewCycle                                                             int
+			priority                                                                int
+			estimatedHours, actualHours                                             float64
 		)
 		if err := rows.Scan(&id, &nsID, &title, &desc, &stateStr, &worker,
 			&acStr, &ofStr, &dagID, &depsStr, &tagsStr, &priority,
@@ -430,7 +467,8 @@ func loadTasks(db *sql.DB) (map[string]map[string]*Task, error) {
 			ReviewCycle:        reviewCycle,
 			CreatedAt:          createdAt,
 			UpdatedAt:          updatedAt,
-			Metadata:           mustUnmarshalStringMap(metaStr),
+			Metadata:           mustUnmarshalStringMap(metaStr.String),
+			metadataDeferred:   !metaStr.Valid,
 		}
 		if out[nsID] == nil {
 			out[nsID] = make(map[string]*Task)
@@ -444,29 +482,37 @@ func loadTasks(db *sql.DB) (map[string]map[string]*Task, error) {
 // Event persistence
 // ---------------------------------------------------------------------------
 
-func insertEvent(db *sql.DB, nsID, taskID string, ev Event) error {
-	meta := mustMarshalJSON(ev.Metadata)
-	_, err := db.Exec(
-		`INSERT INTO events (namespace_id, task_id, transition, from_state, to_state, timestamp, actor, reason, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+func insertEvent(db *sql.Tx, nsID, taskID string, ev Event, inline bool) error {
+	meta, ref, err := storeMetadata(db, nsID, ev.Metadata, inline)
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(
+		`INSERT INTO events (namespace_id, task_id, transition, from_state, to_state, timestamp, actor, reason, metadata, review_blob) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		nsID, taskID, ev.Transition, string(ev.FromState), string(ev.ToState),
-		ev.Timestamp.Format(time.RFC3339Nano), ev.Actor, ev.Reason, meta,
+		ev.Timestamp.Format(time.RFC3339Nano), ev.Actor, ev.Reason, meta, ref,
 	)
 	return err
 }
 
-func loadHistory(db *sql.DB) (map[string]map[string][]Event, error) {
-	rows, err := db.Query(`SELECT namespace_id, task_id, transition, from_state, to_state, timestamp, actor, reason, metadata FROM events ORDER BY id ASC`)
+func loadHistory(ctx context.Context, db *sql.DB, nsID, taskID string) ([]Event, error) {
+	rows, err := db.QueryContext(ctx, `SELECT e.transition,e.from_state,e.to_state,e.timestamp,e.actor,e.reason,
+		e.metadata,e.review_blob,b.body FROM events e
+		LEFT JOIN review_blobs b ON b.namespace_id=e.namespace_id AND b.digest=e.review_blob
+		WHERE e.namespace_id=? AND e.task_id=? ORDER BY e.id`, nsID, taskID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-
-	out := make(map[string]map[string][]Event)
+	out := make([]Event, 0)
 	for rows.Next() {
-		var (
-			nsID, taskID, trans, fromStr, toStr, tsStr, actor, reason, metaStr string
-		)
-		if err := rows.Scan(&nsID, &taskID, &trans, &fromStr, &toStr, &tsStr, &actor, &reason, &metaStr); err != nil {
+		var trans, fromStr, toStr, tsStr, actor, reason, metaStr, ref string
+		var body []byte
+		if err := rows.Scan(&trans, &fromStr, &toStr, &tsStr, &actor, &reason, &metaStr, &ref, &body); err != nil {
+			return nil, err
+		}
+		meta, err := restoreMetadata(metaStr, ref, body)
+		if err != nil {
 			return nil, err
 		}
 		ts, _ := time.Parse(time.RFC3339Nano, tsStr)
@@ -478,12 +524,9 @@ func loadHistory(db *sql.DB) (map[string]map[string][]Event, error) {
 			Timestamp:  ts,
 			Actor:      actor,
 			Reason:     reason,
-			Metadata:   mustUnmarshalStringMap(metaStr),
+			Metadata:   meta,
 		}
-		if out[nsID] == nil {
-			out[nsID] = make(map[string][]Event)
-		}
-		out[nsID][taskID] = append(out[nsID][taskID], ev)
+		out = append(out, ev)
 	}
 	return out, rows.Err()
 }
@@ -527,14 +570,19 @@ func mustUnmarshalStringSlice(s string) []string {
 // ---------------------------------------------------------------------------
 
 func deleteAllForNamespace(db *sql.DB, nsID string) error {
-	tables := []string{"goals", "leader_diaries", "worker_diaries", "worker_handbooks", "workers", "events", "tasks", "dags"}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	tables := []string{"goals", "leader_diaries", "worker_diaries", "worker_handbooks", "workers", "events", "tasks", "dags", "review_blobs"}
 	for _, table := range tables {
-		if _, err := db.Exec("DELETE FROM "+table+" WHERE namespace_id = ?", nsID); err != nil {
+		if _, err := tx.Exec("DELETE FROM "+table+" WHERE namespace_id = ?", nsID); err != nil {
 			return fmt.Errorf("delete %s: %w", table, err)
 		}
 	}
-	if _, err := db.Exec("DELETE FROM namespaces WHERE id = ?", nsID); err != nil {
+	if _, err := tx.Exec("DELETE FROM namespaces WHERE id = ?", nsID); err != nil {
 		return fmt.Errorf("delete namespace: %w", err)
 	}
-	return nil
+	return tx.Commit()
 }
